@@ -1,8 +1,8 @@
 //! Sutherland-Hodgman clipping and shoelace areas.
 //!
-//! The arithmetic (comparisons, interpolation formula, shoelace summation order)
-//! is the one of quickpaver's original kernels, so convex clips are bitwise
-//! reproducible. The code is generic over a vertex buffer:
+//! Areas are summed relative to the first vertex of the ring: with absolute
+//! coordinates the products cancel badly far from the origin (UTM coordinates of
+//! ~5e6 leave an error of ~1e-3 on *every* area). The code is generic over a vertex buffer:
 //!
 //! * [`Poly`]: fixed-size stack buffer, used for convex subjects whose output
 //!   size is bounded (`n_in + n_window_edges`);
@@ -157,17 +157,10 @@ impl Buf for VecPoly {
     }
 }
 
-/// Shoelace area (absolute value), same summation order as the reference.
+/// Shoelace area (absolute value).
 #[inline(always)]
 pub fn area<B: Buf>(p: &B) -> f64 {
-    let (x, y) = (p.xs(), p.ys());
-    let n = x.len();
-    let mut a = 0.0;
-    for i in 0..n {
-        let j = if i + 1 == n { 0 } else { i + 1 };
-        a += x[i] * y[j] - x[j] * y[i];
-    }
-    a.abs() * 0.5
+    signed_area2(p.xs(), p.ys()).abs() * 0.5
 }
 
 /// One pass against an axis-aligned half-plane.
@@ -297,14 +290,21 @@ pub fn clip_convex<B: Buf>(p: &mut B, q: &mut B, wx: &[f64], wy: &[f64]) {
     }
 }
 
-/// Signed (CCW > 0) doubled area of a ring.
+/// Signed (CCW > 0) doubled area of a ring, relative to its first vertex.
 #[inline(always)]
 pub fn signed_area2(x: &[f64], y: &[f64]) -> f64 {
     let m = x.len();
+    if m < 3 {
+        return 0.0;
+    }
+    let y = &y[..m];
+    let (x0, y0) = (x[0], y[0]);
+    let (mut ax, mut ay) = (x[1] - x0, y[1] - y0);
     let mut s = 0.0;
-    for k in 0..m {
-        let k1 = if k + 1 == m { 0 } else { k + 1 };
-        s += x[k] * y[k1] - x[k1] * y[k];
+    for k in 2..m {
+        let (bx, by) = (x[k] - x0, y[k] - y0);
+        s += ax * by - bx * ay;
+        (ax, ay) = (bx, by);
     }
     s
 }

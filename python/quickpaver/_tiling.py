@@ -361,6 +361,11 @@ def _validate_inputs(edge_length: float, anisotropy_ratio: float) -> None:
         raise ValueError("anisotropy_ratio must be strictly positive.")
 
 
+def _validate_surface(surface: Surface) -> None:
+    if not isinstance(surface, Disk) and surface.is_empty:
+        raise ValueError("surface_to_cover is empty.")
+
+
 class PolygonType(StrEnum):
     """Polygon types."""
 
@@ -694,15 +699,13 @@ def gen_rectangular_tiling(
     alignment_point: Optional[ArrayLike] = None,
 ) -> Tuple[shapely.MultiPolygon, Dict[int, List[int]]]:
     """
-    Create a grid of hexagons within the given bounding box.
+    Create a tiling covering the given surface.
 
     Parameters
     ----------
     surface_to_cover : Surface
         Surface to cover with the tiling. Only the polygon intersecting this surface
         are kept.
-    edge_length: float = 1.0
-        Edge length for the base polygon.
     edge_length: float
         Edge length for the base polygon.
         E.g., choosing :py:attr:`PolygonType.RECTANGLE` with `anisotropy_ratio` = 2
@@ -736,6 +739,7 @@ def _rectangular_tiling_arrays(
 ) -> Tuple[NDArrayFloat, NDArrayInt, NDArrayInt, int]:
     """Array core of :func:`gen_rectangular_tiling`: kept rings, adjacency pairs."""
     _validate_inputs(edge_length, anisotropy_ratio)
+    _validate_surface(surface_to_cover)
 
     v_step = edge_length * anisotropy_ratio  #  Vertical step (height of a hexagon)
     h_step = edge_length  # Horizontal step (width of a hexagon)
@@ -837,15 +841,13 @@ def gen_hexagonal_tiling(
     alignment_point: Optional[ArrayLike] = None,
 ) -> Tuple[shapely.MultiPolygon, Dict[int, List[int]]]:
     """
-    Create a grid of hexagons within the given bounding box.
+    Create a tiling covering the given surface.
 
     Parameters
     ----------
     surface_to_cover : Surface
         Surface to cover with the tiling. Only the polygon intersecting this surface
         are kept.
-    edge_length: float = 1.0
-        Edge length for the base polygon.
     edge_length: float
         Edge length for the base polygon.
         E.g., choosing :py:attr:`PolygonType.RECTANGLE` with `anisotropy_ratio` = 2
@@ -879,6 +881,7 @@ def _hexagonal_tiling_arrays(
 ) -> Tuple[NDArrayFloat, NDArrayInt, NDArrayInt, int]:
     """Array core of :func:`gen_hexagonal_tiling`: kept open rings, adjacency pairs."""
     _validate_inputs(edge_length, anisotropy_ratio)
+    _validate_surface(surface_to_cover)
 
     # Calculate the vertical and horizontal step distances between centers of hexagons
     v_step = (
@@ -943,9 +946,12 @@ def _cluster_points(
     boundaries, a gap criterion does not, so noise far below ``tol`` can
     never separate two copies of a point.
 
-    The grouping is done on ``x`` first, then on ``y`` inside every ``x``
-    group, so two points share a cluster when they are chained within
-    ``tol`` along both axes.  Distinct points closer than ``tol`` are
+    Two points share a cluster when they are chained within ``tol`` along
+    both axes.  On an axis-aligned lattice, grouping on ``x`` first and then
+    on ``y`` inside every ``x`` group finds the clusters with two sorts.  On
+    rotated or irregular tilings unrelated points chain along ``x`` alone and
+    those groups are too wide: the points are then clustered in 2D (compiled
+    grid hash).  Distinct points closer than ``tol`` are
     merged; callers must pick ``tol`` well below the smallest feature.
 
     Cost is ``O(n log n)`` with two sorts, both vectorised.  The second one
@@ -965,9 +971,8 @@ def _cluster_points(
         Cluster id of every point.  Ids are ordered lexicographically by
         ``(x, y)``.
     representatives : NDArrayFloat, shape (n_clusters, 2)
-        One coordinate per cluster, in cluster-id order.  All clusters of
-        an ``x`` group share that group's smallest ``x``, so rounding the
-        representatives preserves the strict lexicographic order.
+        One coordinate per cluster, in cluster-id order, within ``tol`` of
+        the points of the cluster (unless distinct points were chained).
     """
     x, y = coords[:, 0], coords[:, 1]
 
@@ -978,6 +983,12 @@ def _cluster_points(
     group_of_sorted_x = np.cumsum(new_x_group)
     x_group = np.empty(len(x), dtype=group_of_sorted_x.dtype)
     x_group[by_x] = group_of_sorted_x
+    first_x = np.flatnonzero(np.concatenate(([True], new_x_group[1:])))
+    last_x = np.append(first_x[1:], len(x)) - 1
+    # copies of a lattice column differ by float noise only; anything wider
+    # mixes different abscissae, which must not share one representative
+    if np.any(x_sorted[last_x] - x_sorted[first_x] > 1e-3 * tol):
+        return _cluster_points_2d(coords, tol)
 
     # Order by (x group, y): sort y, then stably sort the group id, stored
     # in the smallest unsigned dtype that holds it so numpy radix-sorts it.
@@ -999,11 +1010,31 @@ def _cluster_points(
 
     # Representatives: smallest x of the group, smallest y of the cluster.
     first_in_cluster = np.flatnonzero(new_cluster)
-    group_x_min = x_sorted[np.flatnonzero(np.concatenate(([True], new_x_group[1:])))]
+    group_x_min = x_sorted[first_x]
     representatives = np.column_stack(
         (group_x_min[group_sorted[first_in_cluster]], y_sorted[first_in_cluster])
     )
     return cluster_indices, representatives
+
+
+def _cluster_points_2d(
+    coords: NDArrayFloat, tol: float
+) -> Tuple[NDArrayInt, NDArrayFloat]:
+    """General case of :func:`_cluster_points`: single linkage in 2D, each
+    cluster represented by its mean point."""
+    from quickpaver._transfer_matrix import _rs
+
+    labels, mean = _rs.merge_points(
+        np.ascontiguousarray(coords, dtype=np.float64).reshape(-1), float(tol)
+    )
+    # Number the clusters in the order of their coordinates at the resolution
+    # of the tolerance, i.e. of the rounded coordinates given to the user.
+    decimals = int(np.round(-np.log10(tol)))
+    key = np.round(mean, decimals)
+    order = np.lexsort((key[:, 1], key[:, 0]))
+    rank = np.empty(len(order), dtype=np.int64)
+    rank[order] = np.arange(len(order))
+    return rank[labels], mean[order]
 
 
 def _vertex_clusters(
@@ -1208,6 +1239,7 @@ def extract_tiling_edge_centers(
 
 def adjacency_by_shared_vertices(
     polygons: List[shapely.Polygon],
+    n_decimals: int = 2,
 ) -> Dict[int, List[int]]:
     """
     Compute adjacency dictionary based on polygons sharing vertices.
@@ -1227,6 +1259,10 @@ def adjacency_by_shared_vertices(
     ----------
     polygons : list of shapely.Polygon
         List of polygons (triangles, hexagons, etc.)
+    n_decimals : int, optional
+        Vertices closer than ``10**-n_decimals`` are the same vertex. Increase
+        it for polygons whose edges are not much longer than that. By default
+        ``2``.
 
     Returns
     -------
@@ -1235,7 +1271,7 @@ def adjacency_by_shared_vertices(
         indices (sharing at least one vertex).  Polygons without any neighbour
         map to an empty list.
     """
-    _, _, cluster_indices, poly_to_verts = extract_tiling_vertices(polygons)
+    _, _, cluster_indices, poly_to_verts = extract_tiling_vertices(polygons, n_decimals)
     n_polys = len(poly_to_verts)
 
     # polygon id of every input vertex, aligned with cluster_indices
@@ -1562,8 +1598,8 @@ def gen_triangular_tiling(
     alignment_point : Optional[ArrayLike], optional
         World-space coordinate ``(x, y)`` used to align the tiling. If provided,
         one triangle centroid is guaranteed to coincide exactly with this point.
-        If ``None``, the lower-left corner of the surface bounding box is used
-        as the default aligned triangle centroid.
+        If ``None``, the world origin ``(0, 0)`` is used, so that the tiling does
+        not depend on the surface.
 
     Returns
     -------
@@ -1604,6 +1640,7 @@ def _triangular_tiling_arrays(
 ) -> Tuple[NDArrayFloat, NDArrayInt, NDArrayInt, int]:
     """Array core of :func:`gen_triangular_tiling`: kept open rings, adjacency pairs."""
     _validate_inputs(edge_length, anisotropy_ratio)
+    _validate_surface(surface_to_cover)
 
     # Store the horizontal edge length using a short geometric name.
     h = float(edge_length)
@@ -1816,6 +1853,7 @@ def _polygonal_tiling_arrays(
     alignment_point: Optional[ArrayLike] = None,
 ) -> Tuple[NDArrayFloat, NDArrayInt, NDArrayInt, int]:
     """Array core of :func:`gen_polygonal_tiling`: rotated rings, adjacency."""
+    _validate_surface(surface_to_cover)
     origin = surface_to_cover.centroid
     if isinstance(surface_to_cover, Disk):
         # A disk is invariant under rotation about its own centre, which is

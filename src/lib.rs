@@ -12,6 +12,7 @@ pub mod geom;
 pub mod mesh;
 pub mod quality;
 pub mod sampling;
+pub mod subdiv;
 pub mod surface;
 pub mod transfer;
 
@@ -123,11 +124,16 @@ fn rect_items_transfer<'py>(
         };
         let (cx, cy, ca, sa) = to_local;
         let local = p.to_local(&ToLocal { cx, cy, ca, sa });
+        let cell = (xe[1] - xe[0]).min(ye[1] - ye[0]);
+        let (eps_len, eps_area) =
+            transfer::thresholds(cell.min(transfer::mean_size(&local.bounds())));
         let o = RectOpts {
             cell_mask: cm,
             with_geom,
             to_world: self::to_world(to_world),
             interior,
+            eps_len,
+            eps_area,
         };
         transfer::rect_items(&local, &cvx, &Grid { xe, ye }, im, &o)
     });
@@ -187,11 +193,14 @@ fn nonseparable_transfer<'py>(
         half_by,
     };
     let acc = py.detach(|| {
+        let (eps_len, eps_area) = transfer::thresholds(sdx.min(sdy).min(tdx).min(tdy));
         let o = RectOpts {
             cell_mask: sm,
             with_geom,
             to_world: self::to_world(to_world),
             interior,
+            eps_len,
+            eps_area,
         };
         transfer::nonseparable(&q, tm, &o)
     });
@@ -496,7 +505,7 @@ fn polygon_mesh<'py>(
             open.extend_from_slice(r.ring(i));
             off.push(open.len() / 2);
         }
-        let (labels, merged) = mesh::merge_points(&open, tol);
+        let (labels, merged) = mesh::merge_points(&open, tol, mesh::Metric::Euclidean);
         mesh::polygon_cells(&off, &labels, &merged).map(|c| (merged, c))
     });
     let (merged, cells) = res.map_err(|p| {
@@ -511,6 +520,34 @@ fn polygon_mesh<'py>(
             .expect("interleaved points")
             .into_pyarray(py),
         cells.into_pyarray(py),
+    ))
+}
+
+/// Single-linkage merge of interleaved points: chained within `tol` along
+/// both axes. Returns the cluster of every point (numbered by first
+/// occurrence) and the mean point `(m, 2)` of every cluster.
+#[pyfunction]
+fn merge_points<'py>(
+    py: Python<'py>,
+    xy: PyReadonlyArray1<'py, f64>,
+    tol: f64,
+) -> PyResult<(Bound<'py, PyArray1<i64>>, F2<'py>)> {
+    let p = s1(&xy)?;
+    if !p.len().is_multiple_of(2) || !(tol >= 0.0 && tol.is_finite()) {
+        return Err(PyValueError::new_err(
+            "expected (x, y) pairs and a finite tolerance >= 0",
+        ));
+    }
+    if p.iter().any(|v| !v.is_finite()) {
+        return Err(PyValueError::new_err("point coordinates must be finite"));
+    }
+    let (labels, mean) = py.detach(|| mesh::merge_points(p, tol, mesh::Metric::PerAxis));
+    let m = mean.len() / 2;
+    Ok((
+        labels.into_pyarray(py),
+        Array2::from_shape_vec((m, 2), mean)
+            .expect("interleaved points")
+            .into_pyarray(py),
     ))
 }
 
@@ -557,5 +594,6 @@ fn _quickpaver(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(poisson_disk_sampling, m)?)?;
     m.add_function(wrap_pyfunction!(polygon_mesh, m)?)?;
     m.add_function(wrap_pyfunction!(extrude_cells, m)?)?;
+    m.add_function(wrap_pyfunction!(merge_points, m)?)?;
     Ok(())
 }

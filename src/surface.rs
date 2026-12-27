@@ -203,11 +203,19 @@ pub fn points_in_polygon(px: &[f64], py: &[f64], vx: &[f64], vy: &[f64]) -> Vec<
     if n < 3 {
         return vec![false; px.len()];
     }
+    let range = |v: &[f64]| {
+        v.iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &c| {
+                (a.min(c), b.max(c))
+            })
+    };
+    let ((x_min, x_max), (y_min, y_max)) = (range(vx), range(vy));
     px.par_iter()
         .zip(py.par_iter())
         .with_min_len(1024)
         .map(|(&tx, &ty)| {
-            if !(tx.is_finite() && ty.is_finite()) {
+            // also false for non-finite points
+            if !(tx >= x_min && tx <= x_max && ty >= y_min && ty <= y_max) {
                 return false;
             }
             let mut inside = false;

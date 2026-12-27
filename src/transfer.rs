@@ -1,11 +1,37 @@
 //! Transfer-matrix kernels: every candidate search, mask, pre-filter, clip and
 //! area filter of one transfer runs here, in parallel, without the GIL.
 
-use crate::clip::{area, clip_convex, clip_rect, Buf, Poly, VecPoly};
-use crate::geom::{Acc, Polys, ToWorld, KIND_AREA, KIND_GEOS};
+use crate::clip::{area, clip_convex, clip_rect, signed_area2, Buf, Poly, VecPoly};
+use crate::geom::{Acc, Polys, ToLocal, ToWorld, KIND_AREA, KIND_GEOS};
+use crate::subdiv::{self, CellClip, Hit, Windows};
 use rayon::prelude::*;
+use std::collections::HashMap;
 
-pub const EPS_AREA: f64 = 1e-15;
+/// Smallest overlap length / area kept, for cells of unit size or larger.
+pub const EPS: f64 = 1e-15;
+
+/// Overlap thresholds `(length, area)` for cells of typical size `h`: absolute
+/// for ordinary sizes, proportional to the cell below 0.01, so that grids in
+/// small units (degrees, micrometres in metres) do not lose their entries.
+pub fn thresholds(h: f64) -> (f64, f64) {
+    let f = if h > 0.0 { (100.0 * h).min(1.0) } else { 1.0 };
+    (EPS * f, EPS * f * f)
+}
+
+/// Mean bounding-box size of a polygon set.
+pub fn mean_size(b: &[[f64; 4]]) -> f64 {
+    let (s, n) = b
+        .iter()
+        .map(|r| (r[2] - r[0]).max(r[3] - r[1]))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .fold((0.0, 0usize), |(s, n), v| (s + v, n + 1));
+    s / n.max(1) as f64
+}
+
+/// Subjects with at least this many vertices are clipped recursively when they
+/// meet many windows (see [`crate::subdiv`]).
+const HEAVY_VERTS: usize = 24;
+const HEAVY_WINDOWS: usize = 16;
 /// Stack buffer size; convex subjects with more than `STACK - 4` vertices
 /// use the growable buffer instead.
 pub const STACK: usize = 40;
@@ -16,12 +42,6 @@ pub fn clampi(v: f64, hi: isize) -> isize {
     let f = v.floor();
     let i = if f.is_nan() { isize::MIN } else { f as isize };
     i.clamp(0, hi)
-}
-
-/// Strictly positive overlap (`NaN` -> false, like the numpy pre-filter).
-#[inline(always)]
-fn positive(v: f64) -> bool {
-    v > 1e-15
 }
 
 #[inline(always)]
@@ -168,12 +188,15 @@ pub struct RectOpts<'a> {
     pub to_world: Option<ToWorld>,
     /// Use the analytic interior-cell shortcut for convex subjects.
     pub interior: bool,
+    /// Overlap lengths / areas below these are dropped (see [`thresholds`]).
+    pub eps_len: f64,
+    pub eps_area: f64,
 }
 
 /// Clip one subject polygon against the cells `i_lo..=i_hi x j_lo..=j_hi` of
 /// an axis-aligned grid and push every positive-area entry.
 /// `convex`: exterior is convex without holes (the clip is then exact geometry).
-/// `prefilter`: drop cells whose bbox overlap is <= 1e-15 in x or y.
+/// `prefilter`: drop cells whose bbox overlap is <= `eps_len` in x or y.
 /// `scale`: divisor applied to the area (cell area for normalised weights).
 #[allow(clippy::too_many_arguments)]
 fn clip_item_cells(
@@ -205,6 +228,40 @@ fn clip_item_cells(
             (cell, item, w)
         }
     };
+    // `!(v > eps)`: NaN counts as thin
+    let too_thin = |v: f64| !matches!(v.partial_cmp(&o.eps_len), Some(std::cmp::Ordering::Greater));
+    // Large or concave polygon over many cells: recursive clipping.
+    if let Some((polys, p)) = holes {
+        if !small && (i_hi - i_lo + 1) * (j_hi - j_lo + 1) >= HEAVY_WINDOWS {
+            let cc = CellClip {
+                g,
+                mask: o.cell_mask,
+                eps_area: o.eps_area,
+                want_ring: convex && o.with_geom,
+            };
+            for (r, hit) in cc.run(&subdiv::load(polys, p), (i_lo, i_hi, j_lo, j_hi)) {
+                match hit {
+                    Hit::Full => {
+                        let (i, j) = (r % nx, r / nx);
+                        let c = [g.xe[i], g.ye[j], g.xe[i + 1], g.ye[j + 1]];
+                        let ar = (c[2] - c[0]) * (c[3] - c[1]);
+                        let (u, v, w) = push(acc, r, ar / scale);
+                        acc.push_rect(u, v, w, c, o.with_geom, tw);
+                    }
+                    Hit::Area(ar) => {
+                        let (u, v, w) = push(acc, r, ar / scale);
+                        // no geometry was asked from a convex polygon here
+                        acc.push_bare(u, v, w, KIND_AREA, o.with_geom);
+                    }
+                    Hit::Ring(ar, ring) => {
+                        let (u, v, w) = push(acc, r, ar / scale);
+                        acc.push_buf(u, v, w, &ring, o.with_geom, tw);
+                    }
+                }
+            }
+            return;
+        }
+    }
     let rows = if use_interior {
         Some(interior_rows(ex, ey, bb, g, i_lo, i_hi, j_lo, j_hi))
     } else {
@@ -212,7 +269,7 @@ fn clip_item_cells(
     };
     for j in j_lo..=j_hi {
         let (cy0, cy1) = (g.ye[j], g.ye[j + 1]);
-        if prefilter && !positive(cy1.min(bb[3]) - cy0.max(bb[1])) {
+        if prefilter && too_thin(cy1.min(bb[3]) - cy0.max(bb[1])) {
             continue;
         }
         let inner = rows.as_ref().and_then(|r| r[j - j_lo]);
@@ -222,7 +279,7 @@ fn clip_item_cells(
                 continue;
             }
             let (cx0, cx1) = (g.xe[i], g.xe[i + 1]);
-            if prefilter && !positive(cx1.min(bb[2]) - cx0.max(bb[0])) {
+            if prefilter && too_thin(cx1.min(bb[2]) - cx0.max(bb[0])) {
                 continue;
             }
             if let Some((a, b)) = inner {
@@ -241,7 +298,7 @@ fn clip_item_cells(
                     continue;
                 }
                 let ar = area(pp);
-                if ar > EPS_AREA {
+                if ar > o.eps_area {
                     let (u, v, w) = push(acc, r, ar / scale);
                     acc.push_buf(u, v, w, &*pp, o.with_geom, tw);
                 }
@@ -252,7 +309,7 @@ fn clip_item_cells(
             clip_rect(&mut sc.p, &mut sc.q, cx0, cy0, cx1, cy1);
             let mut ar = if sc.p.len() < 3 { 0.0 } else { area(&sc.p) };
             if convex {
-                if ar > EPS_AREA {
+                if ar > o.eps_area {
                     let (u, v, w) = push(acc, r, ar / scale);
                     acc.push_buf(u, v, w, &sc.p, o.with_geom, tw);
                 }
@@ -271,7 +328,7 @@ fn clip_item_cells(
                     }
                 }
             }
-            if ar > EPS_AREA {
+            if ar > o.eps_area {
                 let (u, v, w) = push(acc, r, ar / scale);
                 acc.push_bare(u, v, w, KIND_AREA, o.with_geom);
             }
@@ -619,18 +676,111 @@ impl BinGrid {
     }
 }
 
+impl BinGrid {
+    /// Mean number of boxes met by a box in its own bin is far above what a
+    /// uniform mesh gives: the bins no longer discriminate.
+    fn crowded(&self) -> bool {
+        let sq: f64 = self
+            .start
+            .windows(2)
+            .map(|w| ((w[1] - w[0]) as f64).powi(2))
+            .sum();
+        sq > 64.0 * self.items.len() as f64
+    }
+}
+
+/// Number of children per node of a [`BoxTree`].
+const FAN: usize = 8;
+
+/// Static sort-tile-recursive R-tree: insensitive to the size contrast of the
+/// boxes, slower than [`BinGrid`] on uniform meshes.
+struct BoxTree {
+    items: Vec<u32>,
+    /// `levels[0]`: the sorted item boxes; each next level groups `FAN` boxes.
+    levels: Vec<Vec<[f64; 4]>>,
+}
+
+impl BoxTree {
+    fn build(b: &[[f64; 4]], keep: &[usize]) -> BoxTree {
+        let mid = |i: u32, ax: usize| b[i as usize][ax] + b[i as usize][ax + 2];
+        let mut items: Vec<u32> = keep.iter().map(|&i| i as u32).collect();
+        items.par_sort_unstable_by(|&p, &q| mid(p, 0).total_cmp(&mid(q, 0)).then(p.cmp(&q)));
+        let n_leaf = items.len().div_ceil(FAN);
+        let slab = (n_leaf as f64).sqrt().ceil() as usize * FAN;
+        items.par_chunks_mut(slab.max(1)).for_each(|s| {
+            s.sort_unstable_by(|&p, &q| mid(p, 1).total_cmp(&mid(q, 1)).then(p.cmp(&q)))
+        });
+        let mut levels = vec![items.iter().map(|&i| b[i as usize]).collect::<Vec<_>>()];
+        while levels.last().unwrap().len() > FAN {
+            let up = levels
+                .last()
+                .unwrap()
+                .chunks(FAN)
+                .map(|c| {
+                    c[1..].iter().fold(c[0], |m, r| {
+                        [
+                            m[0].min(r[0]),
+                            m[1].min(r[1]),
+                            m[2].max(r[2]),
+                            m[3].max(r[3]),
+                        ]
+                    })
+                })
+                .collect();
+            levels.push(up);
+        }
+        BoxTree { items, levels }
+    }
+
+    fn query(&self, r: &[f64; 4], eps: f64, stack: &mut Vec<(usize, usize)>, out: &mut Vec<u32>) {
+        stack.clear();
+        stack.push((self.levels.len() - 1, 0));
+        while let Some((lv, first)) = stack.pop() {
+            let boxes = &self.levels[lv];
+            for (k, a) in boxes.iter().enumerate().skip(first).take(FAN) {
+                if a[2].min(r[2]) - a[0].max(r[0]) > eps && a[3].min(r[3]) - a[1].max(r[1]) > eps {
+                    if lv == 0 {
+                        out.push(self.items[k]);
+                    } else {
+                        stack.push((lv - 1, k * FAN));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// For every query box `b` (index order) the tree boxes `a` whose bbox overlap
-/// is strictly positive (> 1e-15) in both axes, sorted by `a`.
+/// is larger than `eps` in both axes, sorted by `a`.
 pub fn bbox_join(
     a: &[[f64; 4]],
     keep_a: &[usize],
     b: &[[f64; 4]],
     keep_b: &[usize],
+    eps: f64,
 ) -> Vec<Vec<(u32, u32)>> {
     if keep_a.is_empty() || keep_b.is_empty() {
         return vec![];
     }
     let g = BinGrid::build(a, keep_a);
+    if g.crowded() {
+        // strongly graded mesh: most boxes share a few bins
+        let t = BoxTree::build(a, keep_a);
+        return keep_b
+            .par_chunks(256)
+            .map(|chunk| {
+                let mut out = Vec::new();
+                let (mut buf, mut stack) = (Vec::new(), Vec::new());
+                for &bi in chunk {
+                    buf.clear();
+                    t.query(&b[bi], eps, &mut stack, &mut buf);
+                    buf.sort_unstable();
+                    out.extend(buf.iter().map(|&ai| (bi as u32, ai)));
+                }
+                out
+            })
+            .collect();
+    }
     keep_b
         .par_chunks(256)
         .map(|chunk| {
@@ -652,7 +802,7 @@ pub fn bbox_join(
                             }
                             let ox = ra[2].min(rb[2]) - ra[0].max(rb[0]);
                             let oy = ra[3].min(rb[3]) - ra[1].max(rb[1]);
-                            if ox > 1e-15 && oy > 1e-15 {
+                            if ox > eps && oy > eps {
                                 buf.push(ai);
                             }
                         }
@@ -668,6 +818,45 @@ pub fn bbox_join(
 
 pub fn keep_idx(n: usize, m: Option<&[bool]>) -> Vec<usize> {
     (0..n).filter(|&i| mask_ok(m, i)).collect()
+}
+
+/// Entry of a non-convex subject: a window entirely covered is its own
+/// intersection, the geometry of the others comes from GEOS.
+fn push_concave(
+    acc: &mut Acc,
+    (a, b): (usize, usize),
+    ar: f64,
+    (wx, wy): (&[f64], &[f64]),
+    with_geom: bool,
+    tw: Option<&ToWorld>,
+) {
+    if with_geom {
+        let full = 0.5 * signed_area2(wx, wy).abs();
+        if full - ar <= 1e-14 * full {
+            let ring = VecPoly {
+                x: wx.to_vec(),
+                y: wy.to_vec(),
+            };
+            acc.push_buf(a, b, ar, &ring, true, tw);
+            return;
+        }
+    }
+    acc.push_bare(a, b, ar, KIND_AREA, with_geom);
+}
+
+/// Window lists (then areas, sorted by window) of the large subjects.
+type Subjects = HashMap<u32, Vec<u32>>;
+type SubjectAreas = HashMap<u32, Vec<(u32, f64)>>;
+
+fn heavy_areas(p: &Polys, s: Subjects, w: &Windows) -> SubjectAreas {
+    s.into_par_iter()
+        .filter(|(_, ids)| ids.len() >= HEAVY_WINDOWS)
+        .map(|(i, ids)| {
+            let mut v = subdiv::window_areas(&subdiv::load(p, i as usize), w, ids);
+            v.sort_unstable_by_key(|e| e.0);
+            (i, v)
+        })
+        .collect()
 }
 
 /// Two irregular polygon sets: bbox join, then per pair a clip with a convex
@@ -686,7 +875,64 @@ pub fn join_clip(
     prefer_a_window: bool,
     with_geom: bool,
 ) -> Acc {
+    // Far from the origin (projected coordinates), work in a shifted frame:
+    // the subtraction is exact and the clips recover full precision.
+    if let Some((cx, cy)) = Polys::far_origin(&pb.bounds()) {
+        let (ca1, sa1) = (1.0, 0.0);
+        #[rustfmt::skip]
+        let tl = ToLocal { cx, cy, ca: ca1, sa: sa1 };
+        #[rustfmt::skip]
+        let back = ToWorld { cx, cy, ca: ca1, sa: sa1 };
+        let (la, lb) = (pa.to_local(&tl), pb.to_local(&tl));
+        return join_clip_near(
+            &la,
+            ca,
+            &lb,
+            cb,
+            a_mask,
+            b_mask,
+            prefer_a_window,
+            with_geom,
+            Some(&back),
+        );
+    }
+    join_clip_near(
+        pa,
+        ca,
+        pb,
+        cb,
+        a_mask,
+        b_mask,
+        prefer_a_window,
+        with_geom,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn join_clip_near(
+    pa: &Polys,
+    ca: &[bool],
+    pb: &Polys,
+    cb: &[bool],
+    a_mask: Option<&[bool]>,
+    b_mask: Option<&[bool]>,
+    prefer_a_window: bool,
+    with_geom: bool,
+    tw: Option<&ToWorld>,
+) -> Acc {
     let (ba, bb) = (pa.bounds(), pb.bounds());
+    let size = mean_size(&ba).min(mean_size(&bb));
+    let (eps_len, _) = thresholds(size);
+    // Rounding error of the clip of one pair: neighbours that only share an
+    // edge would otherwise give a spurious entry of about this area. It uses
+    // the smaller cell of the pair, so that graded meshes keep every overlap.
+    let extent = |r: &[f64; 4]| (r[2] - r[0]).max(r[3] - r[1]);
+    let pair_eps = |a: usize, b: usize| {
+        let reach = bb[b].iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let size = extent(&ba[a]).min(extent(&bb[b]));
+        thresholds(size).1.max(4.0 * f64::EPSILON * reach * size)
+    };
     // degenerate polygons (< 3 vertices) can never overlap anything
     let ka: Vec<usize> = keep_idx(pa.n(), a_mask)
         .into_iter()
@@ -698,30 +944,74 @@ pub fn join_clip(
         .collect();
     let (wax, way, waoff) = pa.ccw_exteriors(ca);
     let (wbx, wby, wboff) = pb.ccw_exteriors(cb);
-    let parts = bbox_join(&ba, &ka, &bb, &kb);
+    let parts = bbox_join(&ba, &ka, &bb, &kb, eps_len);
+    // which side is clipped (the other one is the convex window)
+    let subject_is_b = |a: usize, b: usize| match (prefer_a_window, ca[a], cb[b]) {
+        (true, true, _) | (false, true, false) => Some(true),
+        (_, _, true) => Some(false),
+        _ => None,
+    };
+    // Large subjects meeting many windows: areas by recursive clipping.
+    let pre = {
+        let heavy = |p: &Polys, cv: &[bool]| -> Vec<bool> {
+            (0..p.n())
+                .map(|i| p.n_verts(i) >= HEAVY_VERTS && !(cv[i] && with_geom))
+                .collect()
+        };
+        let (ha, hb) = (heavy(pa, ca), heavy(pb, cb));
+        let (mut sa, mut sb): (Subjects, Subjects) = Default::default();
+        if ha.iter().any(|&h| h) || hb.iter().any(|&h| h) {
+            for &(b, a) in parts.iter().flatten() {
+                match subject_is_b(a as usize, b as usize) {
+                    Some(true) if hb[b as usize] => sb.entry(b).or_default().push(a),
+                    Some(false) if ha[a as usize] => sa.entry(a).or_default().push(b),
+                    _ => {}
+                }
+            }
+        }
+        let win_a = Windows {
+            x: &wax,
+            y: &way,
+            off: &waoff,
+            bounds: &ba,
+        };
+        let win_b = Windows {
+            x: &wbx,
+            y: &wby,
+            off: &wboff,
+            bounds: &bb,
+        };
+        (heavy_areas(pa, sa, &win_b), heavy_areas(pb, sb, &win_a))
+    };
     let accs: Vec<Acc> = parts
         .into_par_iter()
         .map_init(Scratch::default, |sc, pairs| {
             let mut acc = Acc::default();
             for (b, a) in pairs {
                 let (b, a) = (b as usize, a as usize);
+                let eps_area = pair_eps(a, b);
                 // (subject set, subject index, subject convex, window coords)
                 let a_win = || (&wax[waoff[a]..waoff[a + 1]], &way[waoff[a]..waoff[a + 1]]);
                 let b_win = || (&wbx[wboff[b]..wboff[b + 1]], &wby[wboff[b]..wboff[b + 1]]);
-                let choice = if prefer_a_window {
-                    if ca[a] {
-                        Some((pb, b, cb[b], a_win()))
-                    } else if cb[b] {
-                        Some((pa, a, ca[a], b_win()))
-                    } else {
-                        None
+                let side = subject_is_b(a, b);
+                let known = match side {
+                    Some(true) => pre.1.get(&(b as u32)).map(|v| (v, a as u32)),
+                    Some(false) => pre.0.get(&(a as u32)).map(|v| (v, b as u32)),
+                    None => None,
+                };
+                if let Some((v, w)) = known {
+                    if let Ok(k) = v.binary_search_by_key(&w, |e| e.0) {
+                        if v[k].1 > eps_area {
+                            let win = if side == Some(true) { a_win() } else { b_win() };
+                            push_concave(&mut acc, (a, b), v[k].1, win, with_geom, tw);
+                        }
+                        continue;
                     }
-                } else if cb[b] {
-                    Some((pa, a, ca[a], b_win()))
-                } else if ca[a] {
-                    Some((pb, b, cb[b], a_win()))
-                } else {
-                    None
+                }
+                let choice = match side {
+                    Some(true) => Some((pb, b, cb[b], a_win())),
+                    Some(false) => Some((pa, a, ca[a], b_win())),
+                    None => None,
                 };
                 let Some((sp, s, s_convex, (wx, wy))) = choice else {
                     acc.push_bare(a, b, f64::NAN, KIND_GEOS, with_geom);
@@ -739,8 +1029,8 @@ pub fn join_clip(
                         continue;
                     }
                     let ar = area(pp);
-                    if ar > EPS_AREA {
-                        acc.push_buf(a, b, ar, &*pp, with_geom, None);
+                    if ar > eps_area {
+                        acc.push_buf(a, b, ar, &*pp, with_geom, tw);
                     }
                     continue;
                 }
@@ -748,8 +1038,8 @@ pub fn join_clip(
                 clip_convex(&mut sc.p, &mut sc.q, wx, wy);
                 let mut ar = if sc.p.len() < 3 { 0.0 } else { area(&sc.p) };
                 if s_convex {
-                    if ar > EPS_AREA {
-                        acc.push_buf(a, b, ar, &sc.p, with_geom, None);
+                    if ar > eps_area {
+                        acc.push_buf(a, b, ar, &sc.p, with_geom, tw);
                     }
                     continue;
                 }
@@ -764,8 +1054,8 @@ pub fn join_clip(
                         ar -= area(&sc.p);
                     }
                 }
-                if ar > EPS_AREA {
-                    acc.push_bare(a, b, ar, KIND_AREA, with_geom);
+                if ar > eps_area {
+                    push_concave(&mut acc, (a, b), ar, (wx, wy), with_geom, tw);
                 }
             }
             acc
@@ -867,6 +1157,8 @@ mod tests {
             with_geom: true,
             to_world: None,
             interior: true,
+            eps_len: EPS,
+            eps_area: EPS,
         }
     }
 
@@ -914,7 +1206,7 @@ mod tests {
             [5.0, 5.0, 6.0, 6.0],
         ];
         let b = vec![[1.5, 1.5, 2.5, 2.5]];
-        let r = bbox_join(&a, &[0, 1, 2], &b, &[0]);
+        let r = bbox_join(&a, &[0, 1, 2], &b, &[0], EPS);
         let flat: Vec<_> = r.into_iter().flatten().collect();
         assert_eq!(flat, vec![(0, 0), (0, 1)]);
     }

@@ -16,10 +16,10 @@
 
 use rayon::prelude::*;
 
-/// Below this area a triangle is degenerate (score 0), as in the reference.
-const AREA_EPS: f64 = 1e-15;
-/// Squared length below which an edge is treated as a point.
-const SEG_EPS: f64 = 1e-15;
+/// A ring whose signed area is below this fraction of the sum of its absolute
+/// cross products is flat: its centroid is replaced by the vertex mean. Every
+/// test here is relative, so the score does not depend on the length unit.
+const FLAT: f64 = 1e-14;
 
 /// A set of polygons: vertex `v` is `(xy[2 v], xy[2 v + 1])`, polygon `i`
 /// spans vertices `off[i]..off[i + 1]` (minus the last one if `closed`).
@@ -69,15 +69,18 @@ pub fn triangle_quality(p: &[f64]) -> f64 {
     let (ux, uy) = (p[2] - p[0], p[3] - p[1]);
     let (vx, vy) = (p[4] - p[0], p[5] - p[1]);
     let cross = ux * vy - uy * vx;
-    if 0.5 * cross.abs() < AREA_EPS {
-        return 0.0;
-    }
     let c = (ux * ux + uy * uy).sqrt();
     let b = (vx * vx + vy * vy).sqrt();
     let (wx, wy) = (vx - ux, vy - uy);
     let a = (wx * wx + wy * wy).sqrt();
     let s = 0.5 * (a + b + c);
-    2.0 * cross * cross / (s * a * b * c)
+    let q = 2.0 * (cross / (a * b)) * (cross / (s * c));
+    // coincident vertices give 0 / 0
+    if q.is_nan() {
+        0.0
+    } else {
+        q
+    }
 }
 
 /// Area-weighted centroid of an open interleaved ring, relative to its
@@ -87,17 +90,19 @@ fn centroid_rel(p: &[f64]) -> (f64, f64) {
     let n = p.len() / 2;
     let (x0, y0) = (p[0], p[1]);
     let (mut a2, mut cx, mut cy) = (0.0, 0.0, 0.0);
+    let mut a2_abs = 0.0f64;
     // the first vertex is the origin: edges (n-1 -> 0) and (0 -> 1) add nothing
     let (mut xa, mut ya) = (p[2] - x0, p[3] - y0);
     for v in 2..n {
         let (xb, yb) = (p[2 * v] - x0, p[2 * v + 1] - y0);
         let cr = xa * yb - xb * ya;
         a2 += cr;
+        a2_abs += cr.abs();
         cx += (xa + xb) * cr;
         cy += (ya + yb) * cr;
         (xa, ya) = (xb, yb);
     }
-    if (0.5 * a2).abs() < AREA_EPS {
+    if a2.abs() <= FLAT * a2_abs {
         let (mut mx, mut my) = (0.0, 0.0);
         for v in 0..n {
             mx += p[2 * v] - x0;
@@ -113,7 +118,7 @@ fn centroid_rel(p: &[f64]) -> (f64, f64) {
 fn seg_dist2_origin(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
     let (ex, ey) = (bx - ax, by - ay);
     let den = ex * ex + ey * ey;
-    if den < SEG_EPS {
+    if den == 0.0 {
         return ax * ax + ay * ay;
     }
     let t = (-(ax * ex + ay * ey) / den).clamp(0.0, 1.0);

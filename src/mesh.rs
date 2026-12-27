@@ -61,12 +61,20 @@ impl Dsu {
     }
 }
 
+/// Distance used by [`merge_points`].
+#[derive(Clone, Copy, PartialEq)]
+pub enum Metric {
+    Euclidean,
+    /// `max(|dx|, |dy|)`
+    PerAxis,
+}
+
 /// Single-linkage merge of 2D points: two points belong to the same cluster
 /// when a chain of points at most `tol` apart joins them (the flat clusters of
 /// `scipy.cluster.hierarchy.fcluster(linkage(pdist(xy)), tol, "distance")`).
 /// Returns the cluster of every point (numbered by first occurrence) and the
 /// mean position of every cluster (interleaved).
-pub fn merge_points(xy: &[f64], tol: f64) -> (Vec<i64>, Vec<f64>) {
+pub fn merge_points(xy: &[f64], tol: f64, metric: Metric) -> (Vec<i64>, Vec<f64>) {
     let n = xy.len() / 2;
     if n == 0 {
         return (Vec::new(), Vec::new());
@@ -106,7 +114,10 @@ pub fn merge_points(xy: &[f64], tol: f64) -> (Vec<i64>, Vec<f64>) {
     let close = |a: u32, b: u32| {
         let (a, b) = (a as usize, b as usize);
         let (dx, dy) = (xy[2 * a] - xy[2 * b], xy[2 * a + 1] - xy[2 * b + 1]);
-        (dx * dx + dy * dy).sqrt() <= tol
+        match metric {
+            Metric::Euclidean => (dx * dx + dy * dy).sqrt() <= tol,
+            Metric::PerAxis => dx.abs() <= tol && dy.abs() <= tol,
+        }
     };
     // forward half of the 3 x 3 neighbourhood (each pair of cells seen once)
     const NB: [(i64, i64); 4] = [(0, 1), (1, -1), (1, 0), (1, 1)];
@@ -387,10 +398,10 @@ mod tests {
     fn merge_chains_and_tolerance() {
         // 0-1 close, 1-2 close (0-2 not): single linkage joins all three
         let xy = [0.0, 0.0, 0.9, 0.0, 1.8, 0.0, 5.0, 5.0, 5.0, 5.0];
-        let (l, m) = merge_points(&xy, 1.0);
+        let (l, m) = merge_points(&xy, 1.0, Metric::Euclidean);
         assert_eq!(l, vec![0, 0, 0, 1, 1]);
         assert!((m[0] - 0.9).abs() < 1e-15 && m[2] == 5.0);
-        let (l, _) = merge_points(&xy, 0.0);
+        let (l, _) = merge_points(&xy, 0.0, Metric::Euclidean);
         assert_eq!(l, vec![0, 1, 2, 3, 3]);
     }
 

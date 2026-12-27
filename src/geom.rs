@@ -109,6 +109,12 @@ impl Polys {
         (&self.x[s..e], &self.y[s..e])
     }
 
+    /// Number of vertices of polygon `p`, holes included.
+    #[inline(always)]
+    pub fn n_verts(&self, p: usize) -> usize {
+        self.ring_off[self.poly_ring[p + 1]] - self.ring_off[self.poly_ring[p]]
+    }
+
     /// Exterior ring (empty for an empty polygon).
     #[inline(always)]
     pub fn exterior(&self, p: usize) -> (&[f64], &[f64]) {
@@ -149,6 +155,29 @@ impl Polys {
         }
     }
 
+    /// Origin near which the set should be expressed to keep full precision:
+    /// the centre of its bounding box when the set lies far from `(0, 0)`
+    /// compared with its extent, `None` otherwise.
+    pub fn far_origin(bounds: &[[f64; 4]]) -> Option<(f64, f64)> {
+        let mut b = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for r in bounds {
+            b = [
+                b[0].min(r[0]),
+                b[1].min(r[1]),
+                b[2].max(r[2]),
+                b[3].max(r[3]),
+            ];
+        }
+        let c = (0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3]));
+        let ext = (b[2] - b[0]).max(b[3] - b[1]);
+        (c.0.is_finite() && c.1.is_finite() && c.0.abs().max(c.1.abs()) > 4.0 * ext).then_some(c)
+    }
+
     /// Exterior-ring bounding boxes `[xmin, ymin, xmax, ymax]` (closing vertex
     /// included: it equals the first one).
     pub fn bounds(&self) -> Vec<[f64; 4]> {
@@ -180,7 +209,7 @@ impl Polys {
     }
 
     /// Convexity of the exterior ring (holed polygons are never convex). A turn
-    /// counts only when |cross| > 1e-15; fewer than 3 vertices -> not convex.
+    /// counts only when |cross| > 1e-15 (less for edges shorter than 1); fewer than 3 vertices -> not convex.
     pub fn convexity(&self) -> Vec<bool> {
         (0..self.n())
             .into_par_iter()
@@ -236,13 +265,21 @@ pub fn is_convex_ring(x: &[f64], y: &[f64]) -> bool {
     if n < 3 {
         return false;
     }
+    // the tolerance follows the polygon size below unit length, so that small
+    // units (e.g. degrees) do not hide the concave corners
+    let mut e2 = 0.0f64;
+    for k in 0..n {
+        let q = (k + 1) % n;
+        e2 = e2.max((x[q] - x[k]).powi(2) + (y[q] - y[k]).powi(2));
+    }
+    let eps = 1e-15 * e2.min(1.0);
     let (mut pos, mut neg) = (false, false);
     for k in 0..n {
         let (p, q) = ((k + n - 1) % n, (k + 1) % n);
         let (e1x, e1y) = (x[k] - x[p], y[k] - y[p]);
         let (e2x, e2y) = (x[q] - x[k], y[q] - y[k]);
         let cr = e1x * e2y - e1y * e2x;
-        if cr.abs() > 1e-15 {
+        if cr.abs() > eps {
             if cr > 0.0 {
                 pos = true
             } else {

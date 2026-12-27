@@ -682,14 +682,21 @@ def _sort_edges(edges: NDArrayFloat, n: int) -> Tuple[NDArrayFloat, NDArrayInt]:
     return edges[::-1].copy(), np.arange(n - 1, -1, -1)
 
 
+def _overlap_eps(size: float) -> float:
+    """Smallest overlap length kept for cells of a given size: absolute for
+    ordinary sizes, proportional below 0.01 (same rule as the Rust kernels)."""
+    return 1e-15 * min(1.0, 100.0 * size)
+
+
 def _compute_1d_overlaps(
-    edges_a: NDArrayFloat, edges_b: NDArrayFloat
+    edges_a: NDArrayFloat, edges_b: NDArrayFloat, eps: float = 1e-15
 ) -> Tuple[NDArrayInt, NDArrayInt, NDArrayFloat, NDArrayFloat, NDArrayFloat]:
     """
     Find all overlapping interval pairs between two sorted edge arrays.
 
     Returns ``(idx_a, idx_b, overlaps, lo, hi)`` with only positive
-    overlaps, where ``lo``/``hi`` are the overlap interval's own bounds.
+    overlaps (larger than ``eps``), where ``lo``/``hi`` are the overlap
+    interval's own bounds.
     """
     na = len(edges_a) - 1
     nb = len(edges_b) - 1
@@ -721,7 +728,7 @@ def _compute_1d_overlaps(
     lo = np.maximum(left_a[idx_a], left_b[idx_b])
     hi = np.minimum(right_a[idx_a], right_b[idx_b])
     overlaps = hi - lo
-    valid = overlaps > 1e-15
+    valid = overlaps > eps
     return idx_a[valid], idx_b[valid], overlaps[valid], lo[valid], hi[valid]
 
 
@@ -777,8 +784,9 @@ def _separable_entries(
     tgt_x_edges, tx_perm = _sort_edges(raw_x, sx_n)
     tgt_y_edges, ty_perm = _sort_edges(raw_y, sy_n)
 
-    is_x, it_x, ox, xlo, xhi = _compute_1d_overlaps(src_x_edges, tgt_x_edges)
-    is_y, it_y, oy, ylo, yhi = _compute_1d_overlaps(src_y_edges, tgt_y_edges)
+    eps = _overlap_eps(min(source_dx, source_dy, target_dx, target_dy))
+    is_x, it_x, ox, xlo, xhi = _compute_1d_overlaps(src_x_edges, tgt_x_edges, eps)
+    is_y, it_y, oy, ylo, yhi = _compute_1d_overlaps(src_y_edges, tgt_y_edges, eps)
     if len(is_x) == 0 or len(is_y) == 0:
         return _empty_entries()
 
@@ -1077,7 +1085,9 @@ def _compute_transfer_matrix_mixed(
 def _tri_world_coords(mesh: TriMesh) -> Tuple[NDArrayFloat, NDArrayFloat]:
     """Per-triangle vertex world coordinates, each of shape ``(n_tri, 3)``."""
     tv = mesh.tri_verts
-    return mesh.verts_xy[:, 0][tv], mesh.verts_xy[:, 1][tv]
+    # the Rust kernels take float64 (float32 / integer meshes are converted)
+    xy = np.asarray(mesh.verts_xy, dtype=np.float64)
+    return xy[:, 0][tv], xy[:, 1][tv]
 
 
 def _ensure_ccw_triangles(
@@ -1192,6 +1202,11 @@ def _trimesh_polygon_entries(
     return _Entries(src, tgt, weights, coords, ring_len, geos)
 
 
+def _geos_area_eps(polygons: NDArrayFloat) -> float:
+    """Smallest intersection area kept for the pairs computed by GEOS."""
+    return 1e-15 * min(1.0, 1e4 * float(np.mean(shapely.area(polygons))))
+
+
 def _polygon_polygon_entries(
     source_polygons: NDArrayFloat,
     target_polygons: NDArrayFloat,
@@ -1230,7 +1245,7 @@ def _polygon_polygon_entries(
         geos = np.full(len(src), None, dtype=object)
     # GEOS areas can be ~0 (touching / sliver pairs): same filter as Rust
     # (only kind-2 entries can be dropped, Rust entries are already filtered)
-    keep = areas > 1e-15
+    keep = areas > np.where(kind == _KIND_GEOS, _geos_area_eps(target_polygons), 0.0)
     if not keep.all():
         src, tgt, areas = src[keep], tgt[keep], areas[keep]
         if geos is not None:

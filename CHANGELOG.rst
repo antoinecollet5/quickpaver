@@ -2,6 +2,49 @@
 Changelog
 ==============
 
+0.8.1 (unreleased)
+------------------
+
+Wrong results fixed:
+
+* FIX: transfer matrices between two irregular sides (``TriMesh`` / polygons) lost most of
+  their precision far from the origin, because areas were summed in absolute coordinates.
+  With UTM coordinates, row sums were off by ~1e-3 for 100 m domains and by up to 67 % for
+  small cells. Areas are now relative to the cell and the clips run in a shifted frame.
+  Transfers with a ``RectilinearGrid`` on one side were not affected.
+* FIX: grids in small units (cells of ~1e-6 and below, e.g. micrometres in metres) lost
+  entries to absolute thresholds; the thresholds now follow the cell size. Same for
+  ``multipolygon_quality``, which returned ``0`` or values above ``1`` below ~1e-7.
+* FIX: polygons sharing only an edge gave spurious entries of ~1e-14; overlaps below the
+  rounding error of the clip are now dropped.
+* FIX: ``extract_tiling_vertices``, ``extract_tiling_edge_centers`` and
+  ``adjacency_by_shared_vertices`` moved or merged distinct vertices of rotated and
+  irregular tilings: unrelated points chained along x and took the smallest abscissa
+  (up to 9 times the tolerance for 5000 Voronoi cells). They are now clustered in 2D.
+* FIX: ``TriMesh`` with float32 or integer vertices raised ``TypeError`` in transfers, and
+  ``TriMesh.transform`` truncated the rotation matrix of integer meshes.
+* FIX: ``resample_grid`` added a cell when the product rounds up (``100 * 1.1`` gave 111).
+* FIX: tiling an empty surface raises a clear ``ValueError``.
+
+Performance (weights equal to 0.8.0 within ~1e-10 near the origin):
+
+* ENH: large or concave polygons are clipped recursively instead of once per cell: a
+  10,000-vertex polygon on a 500 x 500 grid takes 17 ms instead of 3.2 s, and 25 ms instead
+  of 590 ms on 40,000 triangles. Cells entirely inside need no GEOS geometry (7x to 20x
+  faster with intersections).
+* ENH: strongly graded meshes use a packed R-tree for the bounding-box join: 0.2 s instead
+  of 14 s for 100k x 100k triangles concentrated in a small area.
+* ENH: ``get_polygon_selection_with_dilation_2d`` / ``_3d`` and
+  ``create_selections_array_2d`` only visit the growing front, share identical layers and
+  no longer build the 3D coordinates (16x to 180x faster on a
+  500 x 500 x 10 grid with 25 polygons, same results).
+* ENH: ``RectilinearGrid.center_coords_2d`` builds one layer only, and ``to_shapely`` is
+  ~2x faster.
+
+API:
+
+* ENH: ``adjacency_by_shared_vertices`` accepts ``n_decimals``.
+
 0.8.0 (2026-11-27)
 ------------------
 

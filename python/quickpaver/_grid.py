@@ -13,7 +13,7 @@ from __future__ import annotations
 import abc
 import math
 from dataclasses import dataclass, replace
-from typing import List, Literal, Optional, Sequence, Tuple, Union
+from typing import Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import shapely
@@ -897,12 +897,28 @@ class RectilinearGrid(Grid):
     @property
     def center_coords_2d(self) -> NDArrayFloat:
         """Return the coordinates of the voxel centers for an xy slice."""
-        return self.center_coords[:2, :, :, 0]
+        return self._first_layer_centers(rotated=True)
+
+    def _first_layer_centers(self, rotated: bool) -> NDArrayFloat:
+        """Centers of the ``iz = 0`` cells, shape ``(2, nx, ny)``, without
+        building the coordinates of the other layers."""
+        ix, iy = np.meshgrid(np.arange(self.nx), np.arange(self.ny))
+        flat = np.stack([ix.ravel(), iy.ravel(), np.zeros(ix.size)])
+        size = np.array([[self.dx, self.dy, self.dz]]).T
+        flat = (
+            flat * size
+            + self._local_origin.reshape(3, 1)
+            + np.array([[self.cx, self.cy, self.cz]]).T
+            + size / 2
+        )
+        if rotated:
+            flat = self._rotate_coords(flat)
+        return flat[:2].reshape(2, self.ny, self.nx).transpose(0, 2, 1)
 
     @property
     def non_rot_center_coords_2d(self) -> NDArrayFloat:
         """Return the non rotated coordinates of the voxel centers for an xy slice."""
-        return self.non_rot_center_coords[:2, :, :, 0]
+        return self._first_layer_centers(rotated=False)
 
     @property
     def _opposite_vertice_coords(self) -> NDArrayFloat:
@@ -1080,20 +1096,18 @@ class RectilinearGrid(Grid):
         if inside_points.size == 0:
             return shapely.MultiPolygon([])
 
-        return shapely.affinity.rotate(  # ty:ignore[possibly-missing-submodule]
-            shapely.MultiPolygon(
-                shapely.box(
-                    inside_points[:, 0] - half_dx,
-                    inside_points[:, 1] - half_dy,
-                    inside_points[:, 0] + half_dx,
-                    inside_points[:, 1] + half_dy,
-                )
-            ),
-            angle=self.theta,
-            origin=list(
-                self.rot_center[:2]
-            ),  # must convert to a list to avoid == issues with numpy
-        )
+        xmin, ymin = inside_points[:, 0] - half_dx, inside_points[:, 1] - half_dy
+        xmax, ymax = inside_points[:, 0] + half_dx, inside_points[:, 1] + half_dy
+        if self.theta == 0.0:
+            return shapely.multipolygons(shapely.box(xmin, ymin, xmax, ymax))
+        # rotate the corners (same vertex order as shapely.box) before building
+        # the polygons: far cheaper than an affine transform of the MultiPolygon
+        x = np.stack([xmax, xmax, xmin, xmin], axis=-1) - self.cx
+        y = np.stack([ymin, ymax, ymax, ymin], axis=-1) - self.cy
+        angle = np.deg2rad(self.theta)
+        c, s = np.cos(angle), np.sin(angle)
+        corners = np.stack([self.cx + (x * c - y * s), self.cy + (x * s + y * c)], -1)
+        return shapely.multipolygons(shapely.polygons(corners))
 
     @property
     def contour(self) -> shapely.Polygon:
@@ -1574,13 +1588,13 @@ def create_selections_array_2d(
     # flatten points coordinates
     _sel_array = np.zeros((grid.nx, grid.ny), dtype=np.int32)
 
+    points = grid.center_coords_2d.reshape(2, -1, order="F").T
+
     # The mask sum ensure that a voxel is not selected twice
     mask_sum: Optional[NDArrayBool] = None
     for _polygon, cell_id in zip(polygons, _sel_ids):
         # Select the mesh that belongs to the polygon
-        mask = _contains_points(
-            _polygon, grid.center_coords[:2, :, :, 0].reshape(2, -1, order="F").T
-        )
+        mask = _contains_points(_polygon, points)
         if mask_sum is not None:
             mask = np.logical_and(mask, ~mask_sum)
             mask_sum = np.logical_or(mask, mask_sum)
@@ -1673,6 +1687,51 @@ def binary_dilation(
     return arr
 
 
+def _grow_selections(
+    selection: NDArrayInt,
+    sel_ids: NDArrayInt,
+    domains: Sequence[NDArrayBool],
+) -> NDArrayInt:
+    """Grow every selection inside its own domain until nothing changes.
+
+    One sweep extends each selection in turn by its free 4-connected
+    neighbours. Only the cells added by the previous sweep can have new free
+    neighbours, so each cell is visited once and the cost does not depend on the
+    number of sweeps times the grid size.
+
+    Parameters
+    ----------
+    selection : NDArrayInt, shape (nx, ny)
+        Initial selection, ``0`` for the free cells.
+    sel_ids : NDArrayInt
+        Ids to grow, in order of priority within a sweep.
+    domains : Sequence[NDArrayBool]
+        For every id, the cells ``(nx, ny)`` it may claim.
+    """
+    # one cell of padding, outside every domain: no bounds check needed
+    padded = np.pad(selection, 1)
+    flat = padded.reshape(-1)
+    stride = padded.shape[1]
+    allowed = [np.pad(d, 1).reshape(-1) for d in domains]
+    fronts = [np.flatnonzero(flat == sel_id) for sel_id in sel_ids]
+    growing = True
+    while growing:
+        growing = False
+        for k, sel_id in enumerate(sel_ids):
+            front = fronts[k]
+            if len(front) == 0:
+                continue
+            near = np.concatenate(
+                [front - stride, front - 1, front + 1, front + stride]
+            )
+            near = near[allowed[k][near]]
+            near = np.unique(near[flat[near] == 0])
+            flat[near] = sel_id
+            fronts[k] = near
+            growing |= len(near) > 0
+    return padded[1:-1, 1:-1].copy()
+
+
 def get_polygon_selection_with_dilation_2d(
     polygons: Union[List[NDArrayFloat], List[List[Tuple[float, float]]]],
     grid: RectilinearGrid,
@@ -1710,9 +1769,6 @@ def get_polygon_selection_with_dilation_2d(
     else:
         _selection = selection.copy()
 
-    # initiate _oldselection variable
-    _old_selection = np.zeros_like(_selection)
-
     # Grid coordinates -> Flat array (computed once and reused for every
     # polygon, instead of re-triggering the grid's rotation math each time).
     _center_coords_2d = grid.center_coords_2d
@@ -1732,23 +1788,8 @@ def get_polygon_selection_with_dilation_2d(
         for vertices in polygons
     ]
 
-    # Perform the dilation iteration by iteration to ensure a better split between
-    # the selections.
-    while np.not_equal(_selection, _old_selection).any():
-        # Update the old_grid with the new one for the while
-        _old_selection = _selection.copy()
-        # Perform the dilation for each selection
-        free_cells = _get_free_grid_cells(_selection)
-        for sel_id, inside_polygon in zip(sel_ids, containment_masks):
-            # The mask is free cells + the contained
-            mask = np.logical_and(inside_polygon, free_cells)
-            _selection[
-                binary_dilation(_selection == sel_id, domain_mask=mask, iterations=1)
-            ] = sel_id
-            # A cell claimed by sel_id this sweep must stop being "free" for
-            # the remaining polygons processed in this same sweep.
-            free_cells = _get_free_grid_cells(_selection)
-    return _selection
+    # Sweep by sweep dilation, to ensure a better split between the selections.
+    return _grow_selections(_selection, sel_ids, containment_masks)
 
 
 def _get_vertical_limits_indices(
@@ -1783,8 +1824,8 @@ def get_polygon_selection_with_dilation_3d(
 
     Note
     ----
-    Although there are for loops, this should be quite fast (>30s) even for grids with
-    millions of meshes.
+    Fast even for grids with millions of cells: every z-slice is grown cell by
+    cell from its boundary, and identical slices are computed once.
 
     Parameters
     ----------
@@ -1847,35 +1888,24 @@ def get_polygon_selection_with_dilation_3d(
         ix, iy = _get_centroid_voxel_coords(vertices, grid, _center_coords_2d)
         _selection[ix, iy, _limits[0] : _limits[1] + 1] = sel_id
 
-    # initiate _oldselection variable
-    _old_selection = np.zeros_like(_selection)
-
-    # Perform the dilation iteration by iteration to ensure a better split between
-    # the selections.
-    while np.not_equal(_selection, _old_selection).any():
-        # Update the oldselection with the new one for the while
-        _old_selection = _selection.copy()
-
-        for iz in range(grid.nz):
-            # Perform the dilation for each selection
-            for i, (sel_id, inside_polygon) in enumerate(
-                zip(sel_ids, containment_masks)
-            ):
-                _limits = limits_per_polygon[i]
-                if iz < _limits[0] or iz > _limits[1]:
-                    continue
-                # The mask is free cells + the contained. Free cells are
-                # re-derived from the current (possibly just-updated) slice
-                # so that sequential claims within the same sweep are
-                # respected, matching the original behaviour.
-                mask = np.logical_and(
-                    inside_polygon, _get_free_grid_cells(_selection[:, :, iz])
-                )
-                _selection[:, :, iz][
-                    binary_dilation(
-                        _selection[:, :, iz] == sel_id, domain_mask=mask, iterations=1
-                    )
-                ] = sel_id
+    # The z-slices are independent. Without an initial selection, slices crossed
+    # by the same polygons are identical and computed once.
+    done: Dict[Tuple[int, ...], NDArrayInt] = {}
+    for iz in range(grid.nz):
+        active = tuple(
+            i for i, (bot, top) in enumerate(limits_per_polygon) if bot <= iz <= top
+        )
+        if not active:
+            continue
+        layer = done.get(active) if selection is None else None
+        if layer is None:
+            layer = _grow_selections(
+                _selection[:, :, iz],
+                sel_ids[list(active)],
+                [containment_masks[i] for i in active],
+            )
+            done[active] = layer
+        _selection[:, :, iz] = layer
     return _selection
 
 
@@ -2332,6 +2362,16 @@ def make_rlg_spatial_permutation_matrices(
     )
 
 
+def _resampled_count(n: int, factor: float) -> int:
+    """``max(ceil(n * factor), 1)``, ignoring the rounding error of the product
+    (``100 * 1.1 = 110.00000000000001`` gives 110 cells, not 111)."""
+    exact = n * factor
+    nearest = round(exact)
+    if math.isclose(exact, nearest, rel_tol=1e-12):
+        return max(nearest, 1)
+    return max(math.ceil(exact), 1)
+
+
 def resample_grid(
     original_grid: RectilinearGrid,
     factor_x: float,
@@ -2393,9 +2433,9 @@ def resample_grid(
     grid.
     """
     # Use max(..., 1) to avoid ending up with zero cells along any axis.
-    _nx = int(max(np.ceil(original_grid.nx * factor_x).item(), 1))
-    _ny = int(max(np.ceil(original_grid.ny * factor_y).item(), 1))
-    _nz = int(max(np.ceil(original_grid.nz * factor_z).item(), 1))
+    _nx = _resampled_count(original_grid.nx, factor_x)
+    _ny = _resampled_count(original_grid.ny, factor_y)
+    _nz = _resampled_count(original_grid.nz, factor_z)
 
     return RectilinearGrid(
         cx=original_grid.cx,
@@ -2565,14 +2605,14 @@ class TriMesh:
         """
         theta = np.radians(rot_deg)
         c, s = np.cos(theta), np.sin(theta)
-        rot = np.array([[c, -s], [s, c]], dtype=self.verts_xy.dtype)
+        verts = np.asarray(self.verts_xy)
+        if not np.issubdtype(verts.dtype, np.floating):
+            # an integer rotation matrix would be truncated to 0 / 1
+            verts = verts.astype(np.float64)
+        rot = np.array([[c, -s], [s, c]], dtype=verts.dtype)
         if origin is None:
-            pivot = self.verts_xy.mean(axis=0)
+            pivot = verts.mean(axis=0)
         else:
-            pivot = np.array(origin, dtype=self.verts_xy.dtype)
-        new_xy = (
-            (self.verts_xy - pivot) @ rot.T
-            + pivot
-            + np.array([x, y], dtype=self.verts_xy.dtype)
-        )
+            pivot = np.array(origin, dtype=verts.dtype)
+        new_xy = (verts - pivot) @ rot.T + pivot + np.array([x, y], dtype=verts.dtype)
         return replace(self, verts_xy=new_xy)
